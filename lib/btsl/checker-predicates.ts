@@ -122,7 +122,7 @@ export function checkInputI1(
   document: BTSLDocument,
   boundParams: BoundParams,
   network: bitcoin.Network
-): { code: 'BTSL_ERR_01' | 'BTSL_ERR_02'; message: string } | null {
+): { code: 'BTSL_ERR_01' | 'BTSL_ERR_02' | 'BTSL_ERR_04c'; message: string } | null {
   const chainSpk = normSpkHex(chainUtxo.scriptPubKey);
   if (normSpkHex(psbtSpkHex) !== chainSpk) {
     return {
@@ -132,6 +132,13 @@ export function checkInputI1(
   }
 
   const st = detectScriptTypeFromSpk(chainUtxo.scriptPubKey);
+
+  if (st === 'P2MR') {
+    return {
+      code: 'BTSL_ERR_04c',
+      message: `Input ${input.index}: spending a P2MR output (BIP-360 draft) is not supported`,
+    };
+  }
 
   if (input.type === 'UNLOCK_P2WSH' || input.type === 'UNLOCK_P2TR_SCRIPT') {
     const expected = buildExpectedUnlockScriptPubKey(document, input, boundParams, network);

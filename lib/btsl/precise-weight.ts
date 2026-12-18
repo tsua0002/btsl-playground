@@ -170,7 +170,8 @@ export function buildOutputScriptsForPreciseVsize(
 export function buildWitnessPerInput(
   inputs: BTSLInput[],
   document: BTSLDocument,
-  boundParams: BoundParams
+  boundParams: BoundParams,
+  extraWitnessBytes = 0
 ): Buffer[][] {
   return inputs.map((inp) => {
     if (inp.type === 'UNLOCK_P2WSH' && inp.scriptDef) {
@@ -180,16 +181,22 @@ export function buildWitnessPerInput(
           const wsHex = compileScriptAsmToHex(def, boundParams, inp.scriptParams);
           const ws = Buffer.from(wsHex, 'hex');
           const m = parseMultisigMFromAsm(def.asm);
-          return witnessPlaceholderP2wsh(ws, m);
+          const stack = witnessPlaceholderP2wsh(ws, m);
+          if (extraWitnessBytes > 0) stack.push(Buffer.alloc(extraWitnessBytes));
+          return stack;
         } catch {
           /* fall through */
         }
       }
     }
-    if (inp.type === 'UNLOCK_P2TR_SCRIPT' && inp.scriptDef) {
-      return [Buffer.alloc(64, 0), Buffer.alloc(100, 0), Buffer.alloc(33, 0)];
+    const base =
+      inp.type === 'UNLOCK_P2TR_SCRIPT' && inp.scriptDef
+        ? [Buffer.alloc(64, 0), Buffer.alloc(100, 0), Buffer.alloc(33, 0)]
+        : witnessPlaceholderNative(inp.type);
+    if (extraWitnessBytes > 0 && inp.type !== 'NATIVE_P2PKH') {
+      return [...base, Buffer.alloc(extraWitnessBytes)];
     }
-    return witnessPlaceholderNative(inp.type);
+    return base;
   });
 }
 
@@ -206,9 +213,10 @@ export function computePreciseTxMetrics(
   inputTypesOrInputs: BTSLInput[],
   outputScripts: Buffer[],
   document: BTSLDocument,
-  boundParams: BoundParams
+  boundParams: BoundParams,
+  extraWitnessBytes = 0
 ): { vsize: number; weight: number } {
-  const witnesses = buildWitnessPerInput(inputTypesOrInputs, document, boundParams);
+  const witnesses = buildWitnessPerInput(inputTypesOrInputs, document, boundParams, extraWitnessBytes);
   const tx = new bitcoin.Transaction();
   tx.version = 2;
   tx.locktime = 0;
@@ -239,7 +247,8 @@ export function computePreciseTxMetricsFromPsbt(
   psbt: bitcoin.Psbt,
   schema: BTSLSchema,
   document: BTSLDocument,
-  boundParams: BoundParams
+  boundParams: BoundParams,
+  extraWitnessBytes = 0
 ): { vsize: number; weight: number } {
   const tx = new bitcoin.Transaction();
   tx.version = psbt.version;
@@ -250,7 +259,7 @@ export function computePreciseTxMetricsFromPsbt(
   for (const out of psbt.txOutputs) {
     tx.addOutput(Buffer.from(out.script), out.value);
   }
-  const witnesses = buildWitnessPerInput(schema.inputs, document, boundParams);
+  const witnesses = buildWitnessPerInput(schema.inputs, document, boundParams, extraWitnessBytes);
   for (let i = 0; i < witnesses.length; i++) {
     if (witnesses[i].length > 0) {
       tx.setWitness(i, witnesses[i]);

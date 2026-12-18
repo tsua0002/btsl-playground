@@ -30,6 +30,7 @@ export default function BTSLPlayground() {
   const [parseResult, setParseResult] = useState<ParseResult | null>(null);
   const [params, setParams] = useState<BTSLParam[]>([]);
   const [document, setDocument] = useState<BTSLDocument | null>(null);
+  const [schemaSource, setSchemaSource] = useState('');
   const [boundParams, setBoundParams] = useState<BoundParams | null>(null);
   const [executionResultsBySchema, setExecutionResultsBySchema] = useState<Record<string, ExecutionResult | null>>({});
   const [workflowContext, setWorkflowContext] = useState<WorkflowContext>({ steps: {} });
@@ -600,6 +601,7 @@ export default function BTSLPlayground() {
             disabled={false}
             activeExampleId={activeExampleId}
             onExampleSelected={(id) => setActiveExampleId(id)}
+            onSchemaSource={setSchemaSource}
           />
 
           {/* Card 2 - Parameter Binding */}
@@ -630,6 +632,7 @@ export default function BTSLPlayground() {
                 schemaIndex={activeSchemaIndex}
                 onResult={handleExecutionResultForWorkflow}
                 disabled={!card2Complete}
+                schemaSource={schemaSource}
               />
               <PSBTOutputCard
                 result={activeExecutionResult}
@@ -656,6 +659,7 @@ export default function BTSLPlayground() {
                 schemaName={activeSchemaName ?? document?.schemas?.[activeSchemaIndex]?.name ?? null}
                 onValidationComplete={setValidatorComplete}
                 disabled={!card2Complete}
+                schemaSource={schemaSource}
               />
             </TabsContent>
           </div>

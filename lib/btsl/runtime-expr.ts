@@ -464,15 +464,19 @@ export function checkDustOutputs(
   schema: BTSLSchema,
   outputAmounts: bigint[],
   dustLimit: bigint,
-  logs: RuntimeLogs
+  logs: RuntimeLogs,
+  perOutputLimits?: bigint[]
 ): void {
   logs.push('[BTSL] Checking for dust outputs...');
   for (let i = 0; i < outputAmounts.length; i++) {
     const output = schema.outputs[i];
     if (!output) continue;
     if (output.type === 'OP_RETURN') continue;
-    if (outputAmounts[i] > BigInt(0) && outputAmounts[i] < dustLimit) {
-      throw new Error(`BTSL_ERR_07: Dust output at index ${i} — value=${outputAmounts[i]}`);
+    const limit = perOutputLimits?.[i] ?? dustLimit;
+    if (outputAmounts[i] > BigInt(0) && outputAmounts[i] < limit) {
+      throw new Error(
+        `BTSL_ERR_07: Dust output at index ${i} — value=${outputAmounts[i]} is below ${limit} sats`
+      );
     }
   }
   logs.push('[BTSL] Dust check passed');

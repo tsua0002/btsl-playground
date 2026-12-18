@@ -5,8 +5,6 @@ import type {
   BTSLSchema,
   BTSLInput,
   BTSLOutput,
-  BTSLParam,
-  BTSLScriptDef,
   BoundParams,
   WorkflowContext,
 } from './types';
@@ -14,13 +12,20 @@ import { DUST_LIMIT, toPayloadHex, FEE_BUDGET_VSIZE_SLACK_VB } from './types';
 import { compileScriptAsmToHex } from './script-compiler';
 import { parseMultisigMFromAsm } from './multisig-m';
 import { buildScriptOutputPkScript } from './script-output-pk';
+import { planMakerFields, type MakerBuildOptions } from './maker-plan';
+import { detectTestnetFromBoundParams } from './network-detect';
+import { effectiveDustLimit, explicitDustLimit } from './dust';
+import { buildOutputScriptsForPreciseVsize } from './precise-weight';
+
+export type { MakerBuildOptions };
 
 /** Precise vsize via bitcoin.Transaction.virtualSize() (real scriptPubKeys + placeholder witnesses). */
 function generatePreciseVsizeBlock(
   schema: BTSLSchema,
   constsMap: Record<string, number | string>,
   document: BTSLDocument,
-  boundParams: BoundParams
+  boundParams: BoundParams,
+  extraWitnessBytes: number
 ): string {
   const findScriptDef = (name: string) => document.scriptDefs.find((d) => d.name === name);
 
@@ -113,21 +118,22 @@ function generatePreciseVsizeBlock(
       inLines.push(
         `{ const h = Buffer.alloc(32); h.writeUInt32LE(${idx}, 0); tx.addInput(h, 0, ${seq}, Buffer.alloc(0));`
       );
+      const extra = extraWitnessBytes > 0 ? `, Buffer.alloc(${extraWitnessBytes})` : '';
       if (input.type === 'UNLOCK_P2WSH' && witnessScriptHex) {
         const m = parseMultisigMFromAsm(findScriptDef(input.scriptDef!)?.asm);
         const sigs = Array.from({ length: m }, () => 'Buffer.alloc(73, 0)').join(', ');
         inLines.push(
-          `  tx.setWitness(${idx}, [Buffer.alloc(0), ${sigs}, Buffer.from("${witnessScriptHex}", "hex")]);`
+          `  tx.setWitness(${idx}, [Buffer.alloc(0), ${sigs}, Buffer.from("${witnessScriptHex}", "hex")${extra}]);`
         );
       } else if (input.type === 'NATIVE_P2TR_KEY') {
-        inLines.push(`  tx.setWitness(${idx}, [Buffer.alloc(64, 0)]);`);
+        inLines.push(`  tx.setWitness(${idx}, [Buffer.alloc(64, 0)${extra}]);`);
       } else if (input.type === 'UNLOCK_P2TR_SCRIPT') {
         inLines.push(
-          `  tx.setWitness(${idx}, [Buffer.alloc(64, 0), Buffer.alloc(100, 0), Buffer.alloc(33, 0)]);`
+          `  tx.setWitness(${idx}, [Buffer.alloc(64, 0), Buffer.alloc(100, 0), Buffer.alloc(33, 0)${extra}]);`
         );
       } else {
         inLines.push(
-          `  tx.setWitness(${idx}, [Buffer.alloc(73, 0), Buffer.concat([Buffer.from([0x02]), Buffer.alloc(32, 0)])]);`
+          `  tx.setWitness(${idx}, [Buffer.alloc(73, 0), Buffer.concat([Buffer.from([0x02]), Buffer.alloc(32, 0)])${extra}]);`
         );
       }
       inLines.push(`}`);
@@ -227,7 +233,8 @@ export function generatePSBTCode(
   document: BTSLDocument,
   boundParams: BoundParams,
   schemaIndex: number = 0,
-  workflowContext: WorkflowContext = { steps: {} }
+  workflowContext: WorkflowContext = { steps: {} },
+  options: MakerBuildOptions = {}
 ): string {
   const schema = document.schemas[schemaIndex];
   if (!schema) {
@@ -246,6 +253,33 @@ export function generatePSBTCode(
     constsMap['DUST_LIMIT'] = DUST_LIMIT;
   }
   const utxoAliases = schema.inputs.map((i) => i.utxoAlias).filter(Boolean) as string[];
+  const isTestnet = detectTestnetFromBoundParams(boundParams);
+  const network = isTestnet ? bitcoin.networks.testnet : bitcoin.networks.bitcoin;
+  const pqWitnessExtraBytes = Math.max(0, Math.floor(options.pqWitnessExtraBytes ?? 0));
+  const fieldPlan = planMakerFields(document, schema, boundParams, network, options);
+  const weightScripts = buildOutputScriptsForPreciseVsize(
+    schema,
+    constsMap,
+    (paramKey) => {
+      const p = boundParams[paramKey];
+      if (!p) return undefined;
+      if (typeof p.resolved === 'string') return p.resolved;
+      if (p.resolved && typeof p.resolved === 'object' && 'address' in p.resolved) {
+        return (p.resolved as { address?: string }).address;
+      }
+      return typeof p.rawValue === 'string' ? p.rawValue : undefined;
+    },
+    network,
+    boundParams,
+    document
+  );
+  const declaredDust = explicitDustLimit(document, schema);
+  const dustFallback = BigInt(Number(constsMap.DUST_LIMIT ?? DUST_LIMIT));
+  const outputDust = weightScripts.map((script, i) =>
+    schema.outputs[i]?.type === 'OP_RETURN'
+      ? 0
+      : Number(effectiveDustLimit(script, declaredDust, dustFallback))
+  );
   
   // Serialize bound params for injection
   const boundParamsJson = JSON.stringify(boundParams, (key, value) => {
@@ -256,38 +290,11 @@ export function generatePSBTCode(
   }, 2);
 
   const workflowContextJson = JSON.stringify(workflowContext);
-  
-  // Helper: find SCRIPT_DEFS by name
-  const findScriptDef = (name: string): BTSLScriptDef | undefined => {
-    return document.scriptDefs.find((def) => def.name === name);
-  };
 
   // Generate input building code
   const inputsCode = schema.inputs.map((input, idx) => {
     const utxoRef = input.utxoRef.replace(/^@/, '');
-    let witnessScriptHex: string | null = null;
 
-    // Precompile witnessScript for UNLOCK_P2WSH when a scriptDef is present
-    if (input.type === 'UNLOCK_P2WSH' && input.scriptDef) {
-      const scriptDef = findScriptDef(input.scriptDef);
-      if (scriptDef) {
-        try {
-          witnessScriptHex = compileScriptAsmToHex(
-            scriptDef,
-            boundParams,
-            input.scriptParams
-          );
-        } catch (e) {
-          // Surface as generic compile error in generated code
-          const msg =
-            e instanceof Error ? e.message : 'Unknown script compile error';
-          throw new Error(
-            `BTSL_ERR_00: Failed to compile script "${input.scriptDef}" for input ${idx}: ${msg}`
-          );
-        }
-      }
-    }
-    
     return `
     // Input ${idx}: ${input.utxoRef}
     {
@@ -295,15 +302,11 @@ export function generatePSBTCode(
       if (!utxoData) throw new Error('BTSL_ERR_04b: Unresolved UTXO for ${input.utxoRef}');
       
       const inputObj = buildInput({
-        type: "${input.type || 'NATIVE_P2WPKH'}",
+        planIndex: ${idx},
         txid: utxoData.txid,
         vout: utxoData.vout,
         value: utxoData.value,
         scriptPubKey: utxoData.scriptPubKey,
-        sequence: ${input.sequence ?? 0xffffffff},
-        ${input.scriptDef ? `scriptDef: "${input.scriptDef}",` : ''}
-        ${input.scriptPath ? `scriptPath: "${input.scriptPath}",` : ''}
-        ${witnessScriptHex ? `witnessScript: "${witnessScriptHex}",` : ''}
       }, boundParams);
       
       psbt.addInput(inputObj);
@@ -428,6 +431,7 @@ export function generatePSBTCode(
         ${output.type === 'SCRIPT' && scriptHexEmbedded ? `scriptHex: "${scriptHexEmbedded}",` : ''}
       }, calcVars);
       
+      applyBip32(outputObj, (MAKER_OUTPUTS[${idx}] || {}).bip32);
       psbt.addOutput(outputObj);
       outputValues.push(BigInt(${amountExpr}));
       console.log('[BTSL] Added output ${idx}:', ${output.type === 'SCRIPT' ? `'SCRIPT'` : addressExpr}, '-', ${amountExpr}, 'sats');
@@ -451,9 +455,9 @@ export function generatePSBTCode(
 // ============================================================
 
 // NOTE: PSBT is constructed directly via bitcoinjs-lib.Psbt (no Transaction).
-import * as bitcoin from 'https://esm.sh/bitcoinjs-lib@6.1.6';
-import * as ecc from 'https://esm.sh/tiny-secp256k1@2.2.1';
-import { hex } from 'https://esm.sh/@scure/base@1.2.4';
+import * as bitcoin from 'https://esm.sh/bitcoinjs-lib@7.0.1';
+import * as ecc from 'https://esm.sh/tiny-secp256k1@2.2.4';
+import { hex } from 'https://esm.sh/@scure/base@1.2.6';
 
 bitcoin.initEccLib(ecc);
 
@@ -464,64 +468,64 @@ const workflowContext = ${workflowContextJson};
 // Constants from schema
 const DUST_LIMIT = ${constsMap['DUST_LIMIT'] || DUST_LIMIT};
 
-${generatePreciseVsizeBlock(schema, constsMap, document, boundParams)}
+${generatePreciseVsizeBlock(schema, constsMap, document, boundParams, pqWitnessExtraBytes)}
 
-// Phase 4.2 — buildInput dispatcher function (Psbt input descriptors for bitcoinjs-lib)
+// Field plan shared with the Maker (sequence, prevout, BIP-371, BIP-32).
+const MAKER_INPUTS = ${JSON.stringify(fieldPlan.inputs)};
+const MAKER_OUTPUTS = ${JSON.stringify(fieldPlan.outputs)};
+const MAKER_LOCKTIME = ${fieldPlan.locktime};
+const OUTPUT_DUST = ${JSON.stringify(outputDust)};
+
+function applyBip32(target, items) {
+  if (!items || !items.length) return;
+  const plain = items.filter((d) => !d.taproot).map((d) => ({
+    masterFingerprint: Buffer.from(d.masterFingerprintHex, 'hex'),
+    pubkey: Buffer.from(d.pubkeyHex, 'hex'),
+    path: d.path,
+  }));
+  const tap = items.filter((d) => d.taproot).map((d) => ({
+    masterFingerprint: Buffer.from(d.masterFingerprintHex, 'hex'),
+    pubkey: Buffer.from(d.pubkeyHex, 'hex'),
+    path: d.path,
+    leafHashes: (d.leafHashesHex || []).map((h) => Buffer.from(h, 'hex')),
+  }));
+  if (plain.length) target.bip32Derivation = plain;
+  if (tap.length) target.tapBip32Derivation = tap;
+}
+
+// Phase 4.2 — buildInput (same fields the Maker writes)
 function buildInput(inputDef, boundParams) {
-  const base = {
+  const spec = MAKER_INPUTS[inputDef.planIndex];
+  if (!spec) throw new Error('BTSL_ERR_00: missing maker input plan');
+  const inputObj = {
     hash: inputDef.txid,
     index: inputDef.vout,
-    sequence: inputDef.sequence ?? 0xffffffff,
+    sequence: spec.sequence,
   };
-
-  switch (inputDef.type) {
-    case 'NATIVE_P2WPKH':
-    case 'NATIVE_P2TR_KEY':
-      return {
-        ...base,
-        witnessUtxo: {
-          script: Buffer.from(inputDef.scriptPubKey, 'hex'),
-          value: inputDef.value,
-        },
-      };
-
-    case 'NATIVE_P2PKH':
-      return {
-        ...base,
-        nonWitnessUtxo: inputDef.rawTx,
-      };
-
-    case 'UNLOCK_P2WSH':
-      return {
-        ...base,
-        witnessUtxo: {
-          script: Buffer.from(inputDef.scriptPubKey, 'hex'),
-          value: inputDef.value,
-        },
-        ...(inputDef.witnessScript
-          ? { witnessScript: Buffer.from(inputDef.witnessScript, 'hex') }
-          : {}),
-      };
-
-    case 'UNLOCK_P2TR_SCRIPT':
-      return {
-        ...base,
-        witnessUtxo: {
-          script: Buffer.from(inputDef.scriptPubKey, 'hex'),
-          value: inputDef.value,
-        },
-        // tapLeafScript and controlBlock derived automatically
-      };
-
-    default:
-      return {
-        ...base,
-        witnessUtxo: {
-          script: Buffer.from(inputDef.scriptPubKey, 'hex'),
-          value: inputDef.value,
-        },
-      };
+  if (!spec.legacy) {
+    inputObj.witnessUtxo = {
+      script: Buffer.from(inputDef.scriptPubKey, 'hex'),
+      value: BigInt(inputDef.value),
+    };
   }
+  if (spec.nonWitnessUtxoHex) {
+    inputObj.nonWitnessUtxo = Buffer.from(spec.nonWitnessUtxoHex, 'hex');
+  }
+  if (spec.witnessScriptHex) {
+    inputObj.witnessScript = Buffer.from(spec.witnessScriptHex, 'hex');
+  }
+  if (spec.tapInternalKeyHex) {
+    inputObj.tapInternalKey = Buffer.from(spec.tapInternalKeyHex, 'hex');
+  }
+  if (spec.tapLeafScript) {
+    inputObj.tapLeafScript = spec.tapLeafScript.map((leaf) => ({
+      leafVersion: leaf.leafVersion,
+      script: Buffer.from(leaf.scriptHex, 'hex'),
+      controlBlock: Buffer.from(leaf.controlBlockHex, 'hex'),
+    }));
+  }
+  applyBip32(inputObj, spec.bip32);
+  return inputObj;
 }
 
 // Phase 4.3 — buildOutput dispatcher function (Psbt output descriptors for bitcoinjs-lib)
@@ -530,7 +534,7 @@ function buildOutput(outputDef, calcVars) {
     case 'ADDRESS':
       return {
         address: outputDef.address,
-        value: Number(outputDef.amount),
+        value: BigInt(outputDef.amount),
       };
 
     case 'CHANGE': {
@@ -538,7 +542,7 @@ function buildOutput(outputDef, calcVars) {
       if (changeAmount < 0n) throw new Error('BTSL_ERR_08: Negative change amount');
       return {
         address: outputDef.address,
-        value: Number(changeAmount),
+        value: changeAmount,
       };
     }
 
@@ -549,7 +553,7 @@ function buildOutput(outputDef, calcVars) {
       }
       return {
         script: Buffer.from(h, 'hex'),
-        value: Number(outputDef.amount),
+        value: BigInt(outputDef.amount),
       };
     }
 
@@ -584,8 +588,9 @@ async function buildPSBT() {
   console.log('[BTSL] ========================================');
   
   // Phase 4.1 — Initialize native PSBT (bitcoinjs-lib Psbt only)
-  const psbt = new bitcoin.Psbt({ network: bitcoin.networks.bitcoin });
-  console.log('[BTSL] Initialized PSBT (BIP174, bitcoinjs-lib Psbt)');
+  const psbt = new bitcoin.Psbt({ network: ${isTestnet ? 'bitcoin.networks.testnet' : 'bitcoin.networks.bitcoin'} });
+  psbt.setLocktime(MAKER_LOCKTIME);
+  console.log('[BTSL] Initialized PSBT (BIP174, bitcoinjs-lib Psbt), nLockTime', MAKER_LOCKTIME);
   
   const inputValues = [];
   const outputValues = [];
@@ -640,8 +645,9 @@ ${assertsCode}
   console.log('[BTSL] Checking for dust outputs...');
   for (let i = 0; i < outputValues.length; i++) {
     // Skip OP_RETURN (index can be detected by type or zero amount)
-    if (outputValues[i] > 0n && outputValues[i] < BigInt(DUST_LIMIT)) {
-      throw new Error(\`BTSL_ERR_07: Dust output at index \${i} — value=\${outputValues[i]}\`);
+    const dustAt = OUTPUT_DUST[i] ?? DUST_LIMIT;
+    if (outputValues[i] > 0n && outputValues[i] < BigInt(dustAt)) {
+      throw new Error(\`BTSL_ERR_07: Dust output at index \${i} — value=\${outputValues[i]} is below \${dustAt} sats\`);
     }
   }
   console.log('[BTSL] Dust check passed');
