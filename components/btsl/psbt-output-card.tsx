@@ -20,10 +20,12 @@ import {
   Unlock,
   ExternalLink,
   QrCode,
+  Download,
 } from 'lucide-react';
 import type { ExecutionResult } from './code-generation-card';
 import type { WorkflowContext } from '@/lib/btsl/types';
-import { QRCodeModal } from '@/components/btsl/qr-code-display';
+import { BbqrModal, QRCodeModal } from '@/components/btsl/qr-code-display';
+import { downloadPsbt, psbtFilename } from '@/lib/btsl/psbt-codec';
 
 interface PSBTOutputCardProps {
   result: ExecutionResult | null;
@@ -112,6 +114,20 @@ export function PSBTOutputCard({
 
   /** Practical URL length limits vary by browser; warn only on very large PSBTs. */
   const mempoolPreviewMaybeTooLong = (result?.psbtHex?.length ?? 0) > 16_000;
+
+  const psbtBytes = useMemo(() => {
+    const b64 = result?.success ? result.psbtBase64 : undefined;
+    if (!b64) return new Uint8Array();
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }, [result]);
+
+  const handleDownload = useCallback(() => {
+    if (!psbtBytes.length) return;
+    downloadPsbt(psbtBytes, psbtFilename(schemaName ?? undefined, result?.summary?.psbtVersion ?? 0));
+  }, [psbtBytes, schemaName, result?.summary?.psbtVersion]);
 
   if (disabled || !result?.success) {
     return (
@@ -258,6 +274,22 @@ export function PSBTOutputCard({
           </div>
         )}
 
+        <div className="flex flex-wrap gap-2">
+          <Button onClick={handleDownload} variant="outline">
+            <Download className="mr-2 h-4 w-4" />
+            Download .psbt
+          </Button>
+          <BbqrModal
+            bytes={psbtBytes}
+            trigger={
+              <Button variant="outline">
+                <QrCode className="mr-2 h-4 w-4" />
+                BBQr
+              </Button>
+            }
+          />
+        </div>
+
         {/* PSBT Formats */}
         <Tabs defaultValue="hex">
           <TabsList className="grid w-full grid-cols-2">
@@ -285,7 +317,7 @@ export function PSBTOutputCard({
                 )}
               </Button>
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <Button onClick={handleCopyBase64} variant="outline" className="flex-1">
                 <Copy className="mr-2 h-4 w-4" />
                 Copy Base64
@@ -417,7 +449,7 @@ export function PSBTOutputCard({
               <AccordionTrigger>Coldcard / hardware wallets</AccordionTrigger>
               <AccordionContent>
                 <ol className="list-decimal ml-4 space-y-1 text-sm">
-                  <li>Copy the PSBT Base64 (or Hex) and load it into your coordinator (Sparrow/Specter/etc.).</li>
+                  <li>Download the <span className="font-mono">.psbt</span> file (or copy Base64) and load it into Sparrow, or copy it to the Coldcard SD card.</li>
                   <li>Export to the hardware device (QR / file / USB depending on device).</li>
                   <li>Verify outputs and fee rate on-device, then sign.</li>
                   <li>Import the signed PSBT back into the coordinator and broadcast.</li>
@@ -477,9 +509,13 @@ export function PSBTOutputCard({
               </h5>
               <div className="space-y-1">
                 {summary.outputs.map((output, idx) => (
-                  <div key={idx} className="flex justify-between text-sm font-mono bg-background rounded px-3 py-2">
-                    <span className="text-muted-foreground">Output {output.index}</span>
-                    <span className="font-semibold">
+                  <div key={idx} className="flex justify-between gap-3 text-sm font-mono bg-background rounded px-3 py-2">
+                    <span className="text-muted-foreground">
+                      Output {output.index}
+                      {output.role === 'CHANGE' ? ' · CHANGE' : output.role ? ` · ${output.role}` : ''}
+                      {output.address ? ` · ${output.address}` : ''}
+                    </span>
+                    <span className="font-semibold shrink-0">
                       {output.value === '0' ? 'OP_RETURN' : `${parseInt(output.value).toLocaleString()} sats`}
                     </span>
                   </div>
@@ -500,12 +536,59 @@ export function PSBTOutputCard({
             </div>
 
             {/* Fee Rate */}
-            <div className="text-center pt-2 border-t">
-              <p className="text-sm text-muted-foreground">Effective Fee Rate</p>
-              <p className="text-lg font-semibold font-mono">
-                {(parseInt(summary.fees) / summary.vsize).toFixed(2)} sat/vB
-              </p>
+            <div className="grid grid-cols-2 gap-4 pt-2 border-t text-center">
+              <div>
+                <p className="text-sm text-muted-foreground">Effective Fee Rate</p>
+                <p className="text-lg font-semibold font-mono">
+                  {summary.feeRateSatVb ?? (parseInt(summary.fees) / summary.vsize).toFixed(2)} sat/vB
+                </p>
+              </div>
+              <div>
+                <p className="text-sm text-muted-foreground">Fee share of inputs</p>
+                <p className="text-lg font-semibold font-mono">{summary.feeSharePct ?? '—'}</p>
+              </div>
             </div>
+            {summary.locktime ? (
+              <p className="text-xs text-muted-foreground text-center">nLockTime {summary.locktime}</p>
+            ) : null}
+            {summary.psbtVersion === 2 ? (
+              <p className="text-xs text-muted-foreground text-center">Exported as PSBT v2</p>
+            ) : null}
+            {summary.feeShareWarning === 'high' && (
+              <Alert variant="destructive">
+                <AlertTriangle className="h-4 w-4" />
+                <AlertTitle>Fee share above 10%</AlertTitle>
+                <AlertDescription>
+                  This fee is {summary.feeSharePct} of the input value. Coldcard rejects fees above 10% of the total by default.
+                </AlertDescription>
+              </Alert>
+            )}
+            {summary.feeShareWarning === 'notice' && (
+              <Alert>
+                <AlertTriangle className="h-4 w-4" />
+                <AlertTitle>Fee share above 5%</AlertTitle>
+                <AlertDescription>
+                  This fee is {summary.feeSharePct} of the input value. Coldcard warns above 5% by default.
+                </AlertDescription>
+              </Alert>
+            )}
+            {summary.changeMissingBip32 && (
+              <Alert>
+                <AlertTriangle className="h-4 w-4" />
+                <AlertTitle>CHANGE is not labeled for the signer</AlertTitle>
+                <AlertDescription>
+                  Coldcard treats an output as change only when the PSBT carries its BIP-32 path. Add
+                  NAME.bip32 and NAME.pubkey lines to the .params file if you want that label.
+                </AlertDescription>
+              </Alert>
+            )}
+            {summary.outputs.some((o) => o.note) && (
+              <div className="space-y-1 text-xs text-muted-foreground">
+                {summary.outputs.filter((o) => o.note).map((o) => (
+                  <p key={o.index}>Output {o.index}: {o.note}</p>
+                ))}
+              </div>
+            )}
           </div>
         )}
 

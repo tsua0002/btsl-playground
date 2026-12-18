@@ -1,5 +1,9 @@
 // BTSL Type Definitions
 
+import type { Bip32Origin } from './bip32-origin';
+
+export type { Bip32Origin };
+
 export type ParamType = 'UTXO' | 'ADDRESS' | 'FEERATE' | 'HEX_DATA' | 'SATOSHI' | 'PUBKEY' | 'UNTYPED';
 
 export interface BTSLParam {
@@ -117,8 +121,12 @@ export interface ResolvedUTXO {
   vout: number;
   value: number;
   scriptPubKey: string;
-  scriptType: 'P2PKH' | 'P2WPKH' | 'P2TR' | 'P2WSH' | 'P2SH' | 'UNKNOWN';
+  scriptType: 'P2PKH' | 'P2WPKH' | 'P2TR' | 'P2WSH' | 'P2SH' | 'P2MR' | 'UNKNOWN';
   address?: string;
+  /** Confirmations at bind time, when the outpoint was checked. */
+  confirmations?: number;
+  /** Full previous transaction hex, for nonWitnessUtxo. */
+  prevTxHex?: string;
 }
 
 export interface BoundParams {
@@ -128,6 +136,8 @@ export interface BoundParams {
     resolved?: ResolvedUTXO | number | string;
     /** When true, OP_RETURN payload is treated as UTF-8 text and converted to hex */
     payloadAsText?: boolean;
+    /** Optional signer origin from the `.params` file. */
+    bip32?: Bip32Origin;
   };
 }
 

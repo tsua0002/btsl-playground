@@ -16,7 +16,7 @@ import {
   logWeightWarning,
   computeOutputAmounts,
 } from './runtime-expr';
-import { computePreciseTxMetricsFromPsbt } from './precise-weight';
+import { buildOutputScriptsForPreciseVsize, computePreciseTxMetricsFromPsbt, resolveBoundParamAddress } from './precise-weight';
 import { boundParamsWithPsbtImpliedFeerate } from './schema-feerate';
 import {
   getPsbtInputSpkHex,
@@ -27,6 +27,19 @@ import {
   checkOutputsO1,
 } from './checker-predicates';
 import { detectTestnetFromBoundParams } from './network-detect';
+import {
+  convertPsbtVersion,
+  decodePsbtPayload,
+  psbtVersionOf,
+  readBtslSchemaDigest,
+  schemaDigest,
+} from './psbt-codec';
+import { effectiveDustLimit, explicitDustLimit } from './dust';
+
+export interface CheckerOptions {
+  pqWitnessExtraBytes?: number;
+  schemaSource?: string;
+}
 
 export interface CheckerResult {
   success: boolean;
@@ -72,7 +85,8 @@ export async function runCheckerPipeline(
   document: BTSLDocument,
   schema: BTSLSchema,
   boundParams: BoundParams,
-  workflowContext: WorkflowContext
+  workflowContext: WorkflowContext,
+  options: CheckerOptions = {}
 ): Promise<CheckerResult> {
   const { logs, sink } = createLogCollector();
 
@@ -98,16 +112,27 @@ export async function runCheckerPipeline(
     const trimmed = psbtBase64OrHex.trim();
     let psbt: bitcoin.Psbt;
     try {
-      psbt = bitcoin.Psbt.fromBase64(trimmed, { network });
-    } catch {
-      try {
-        psbt = bitcoin.Psbt.fromHex(trimmed, { network });
-      } catch (e) {
-        return fail(
-          'BTSL_ERR_00',
-          `Failed to decode PSBT as base64 or hex: ${e instanceof Error ? e.message : String(e)}`
-        );
+      const raw = decodePsbtPayload(trimmed);
+      const version = psbtVersionOf(raw);
+      const digest = readBtslSchemaDigest(raw);
+      logs.push(`[checker] PSBT version v${version}`);
+      if (digest) {
+        const hex = Buffer.from(digest).toString('hex');
+        logs.push(`[checker] Proprietary BTSL schema sha256: ${hex}`);
+        if (options.schemaSource) {
+          const want = Buffer.from(schemaDigest(options.schemaSource)).toString('hex');
+          if (want !== hex) {
+            logs.push('[checker] Schema hash does not match the schema loaded in the playground');
+          }
+        }
       }
+      const v0 = version === 2 ? convertPsbtVersion(raw, 0) : raw;
+      psbt = bitcoin.Psbt.fromBuffer(Buffer.from(v0), { network });
+    } catch (e) {
+      return fail(
+        'BTSL_ERR_00',
+        `Failed to decode PSBT as base64 or hex: ${e instanceof Error ? e.message : String(e)}`
+      );
     }
 
     /* Phase shape — S-1 / S-2 (fast-fail) → BTSL_ERR_13 */
@@ -228,12 +253,19 @@ export async function runCheckerPipeline(
       return BigInt(0);
     };
 
+    const pqWitnessExtraBytes = Math.max(0, Math.floor(options.pqWitnessExtraBytes ?? 0));
     const { vsize, weight: txWeightWu } = computePreciseTxMetricsFromPsbt(
       psbt,
       schema,
       document,
-      boundParams
+      boundParams,
+      pqWitnessExtraBytes
     );
+    if (pqWitnessExtraBytes > 0) {
+      logs.push(
+        `[checker] Fee replay adds ${pqWitnessExtraBytes} witness bytes per segwit input (PQ size override)`
+      );
+    }
     logs.push(
       `[checker] vSize from PSBT + schema witness template: ${vsize} vB (${txWeightWu} wu)`
     );
@@ -310,7 +342,22 @@ export async function runCheckerPipeline(
         : BigInt(Number(consts.DUST_LIMIT));
     try {
       const psbtOutAmounts = [...Array(outLen)].map((_, i) => psbt.txOutputs[i].value);
-      checkDustOutputs(schema, psbtOutAmounts, dustLimit, sink);
+      const declaredDust = explicitDustLimit(document, schema);
+      const constsMap: Record<string, number | string> = {};
+      for (const c of document.consts) constsMap[c.name] = c.value;
+      for (const c of schema.consts ?? []) constsMap[c.name] = c.value;
+      const scripts = buildOutputScriptsForPreciseVsize(
+        schema,
+        constsMap,
+        (paramKey) => resolveBoundParamAddress(boundParams, paramKey),
+        network,
+        boundParams,
+        document
+      );
+      const perOutput = scripts.map((script, i) =>
+        schema.outputs[i]?.type === 'OP_RETURN' ? BigInt(0) : effectiveDustLimit(script, declaredDust, dustLimit)
+      );
+      checkDustOutputs(schema, psbtOutAmounts, dustLimit, sink, perOutput);
     } catch (e) {
       if (e instanceof Error && e.message.startsWith('BTSL_ERR_07')) {
         return fail('BTSL_ERR_07', e.message);

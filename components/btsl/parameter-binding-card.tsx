@@ -15,6 +15,8 @@ import type { WorkflowContext, WorkflowOutputRef } from '@/lib/btsl/types';
 import { BTSLParam, BoundParams, ResolvedUTXO, ParamType } from '@/lib/btsl/types';
 import { fetchUTXO, fetchFeeRate, fetchUTXOByPubkey, fetchUTXOByAddress, validateAddress, validateHexData, parseUTXOString, type PubkeyAddressType } from '@/lib/btsl/api';
 import { parseDotParamsFile, upsertParamsFileLine, lookupParamsFileValue } from '@/lib/btsl/params-file';
+import { parseBip32Annotations } from '@/lib/btsl/bip32-origin';
+import { segwitV2AddressFromHex } from '@/lib/btsl/pq';
 import { hydrateBoundParamsFromValues } from '@/lib/btsl/hydrate-bound-params';
 import { parseWorkflowOutpoint, resolveWorkflowUtxo } from '@/lib/btsl/workflow-utxo';
 
@@ -123,6 +125,7 @@ export function ParameterBindingCard({
   const [paramsFileText, setParamsFileText] = useState('');
   const [paramsFileWarnings, setParamsFileWarnings] = useState<string[]>([]);
   const [isValidating, setIsValidating] = useState(false);
+  const [minConfirmations, setMinConfirmations] = useState(1);
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
 
   const paramNamesKey = params.map((p) => p.name).join('\0');
@@ -188,7 +191,10 @@ export function ParameterBindingCard({
       updateParamState(paramName, { isLoading: true, error: undefined });
 
       try {
-        const utxo = await fetchUTXO(parsed.txid, parsed.vout);
+        const utxo = await fetchUTXO(parsed.txid, parsed.vout, {
+          checkSpendable: true,
+          minConfirmations,
+        });
         updateParamState(paramName, {
           resolved: utxo,
           isLoading: false,
@@ -203,7 +209,7 @@ export function ParameterBindingCard({
         });
       }
     },
-    [updateParamState]
+    [updateParamState, minConfirmations]
   );
 
   const handleFetchUTXO = useCallback(
@@ -305,8 +311,11 @@ export function ParameterBindingCard({
         const srcType = derivedParamSourceTypes[aliasParamName] ?? 'PUBKEY';
         const utxo =
           srcType === 'ADDRESS'
-            ? await fetchUTXOByAddress(trimmed)
-            : await fetchUTXOByPubkey(trimmed, 'mainnet', derivedParamAddressTypes[aliasParamName] ?? 'P2WPKH');
+            ? await fetchUTXOByAddress(trimmed, { checkSpendable: true, minConfirmations })
+            : await fetchUTXOByPubkey(trimmed, 'mainnet', derivedParamAddressTypes[aliasParamName] ?? 'P2WPKH', {
+                checkSpendable: true,
+                minConfirmations,
+              });
         derivedAutoSuccessSourceRef.current[aliasParamName] = trimmed;
         updateParamState(aliasParamName, {
           value: `${utxo.txid}:${utxo.vout}`,
@@ -324,7 +333,7 @@ export function ParameterBindingCard({
         });
       }
     },
-    [derivedParamSources, derivedParamSourceTypes, derivedParamAddressTypes, paramStates, updateParamState]
+    [derivedParamSources, derivedParamSourceTypes, derivedParamAddressTypes, paramStates, updateParamState, minConfirmations]
   );
 
   const derivedSourceValuesKey = useMemo(() => {
@@ -557,6 +566,15 @@ export function ParameterBindingCard({
     });
     const hydrateParams = params.filter((p) => p.name in values);
 
+    let bip32ByParam: ReturnType<typeof parseBip32Annotations> = {};
+    try {
+      bip32ByParam = parseBip32Annotations(parseDotParamsFile(paramsFileText).entries);
+    } catch (e) {
+      setValidationErrors([e instanceof Error ? e.message : String(e)]);
+      setIsValidating(false);
+      return;
+    }
+
     const result = await hydrateBoundParamsFromValues(hydrateParams, values, {
       payloadParamNames,
       payloadAsText,
@@ -565,6 +583,8 @@ export function ParameterBindingCard({
       derivedParamAddressTypes,
       workflowDerivedUtxos,
       workflowContext: workflowContext ?? { steps: {} },
+      utxoCheck: { checkSpendable: true, minConfirmations },
+      bip32ByParam,
     });
 
     if (!result.ok) {
@@ -587,6 +607,8 @@ export function ParameterBindingCard({
     workflowDerivedUtxos,
     workflowContext,
     onBound,
+    paramsFileText,
+    minConfirmations,
   ]);
 
   const allValid = visibleParams.every((p) => {
@@ -861,6 +883,22 @@ export function ParameterBindingCard({
               <span className="text-muted-foreground">Type:</span>
               <span>{state.resolved.scriptType}</span>
             </div>
+            {typeof state.resolved.confirmations === 'number' && (
+              <div className="flex justify-between">
+                <span className="text-muted-foreground">Confirmations:</span>
+                <span>{state.resolved.confirmations}</span>
+              </div>
+            )}
+            {state.resolved.scriptType === 'P2MR' && (
+              <p className="mt-1 text-amber-700 dark:text-amber-400">
+                Experimental BIP-360 P2MR (
+                {segwitV2AddressFromHex(
+                  state.resolved.scriptPubKey,
+                  state.resolved.address?.startsWith('tb') ? 'tb' : 'bc'
+                )}
+                ). Spending is refused.
+              </p>
+            )}
             {state.resolved.address && (
               <div className="flex justify-between">
                 <span className="text-muted-foreground">Address:</span>
@@ -1003,8 +1041,24 @@ export function ParameterBindingCard({
             <p className="text-xs text-muted-foreground">
               After <strong>Confirm Parameters</strong>, the Checker uses your confirmed field values; the box above stays
               in sync when you use <strong>Fetch Current</strong> on fee rate. Use Apply to load a file, then Confirm so
-              Maker and Validator share the same binding.
+              Maker and Validator share the same binding. Optional BIP-32 lines such as{' '}
+              <span className="font-mono">CHANGE.bip32=00112233/84&apos;/0&apos;/0&apos;/1/0</span> and{' '}
+              <span className="font-mono">CHANGE.pubkey=02…</span> are attached for signers that label change.
             </p>
+            <div className="flex items-center gap-3">
+              <Label htmlFor="min-confirmations" className="text-xs whitespace-nowrap">
+                Minimum confirmations
+              </Label>
+              <Input
+                id="min-confirmations"
+                type="number"
+                min={0}
+                value={minConfirmations}
+                onChange={(e) => setMinConfirmations(Math.max(0, Number(e.target.value) || 0))}
+                className="h-8 w-24"
+              />
+              <span className="text-xs text-muted-foreground">Spent outputs are always rejected. Use 0 to allow unconfirmed.</span>
+            </div>
           </div>
         )}
 

@@ -4,6 +4,9 @@ import { useState, useCallback, useRef } from 'react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
+import { Switch } from '@/components/ui/switch';
+import { Label } from '@/components/ui/label';
+import { Input } from '@/components/ui/input';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Spinner } from '@/components/ui/spinner';
 import { Code, Play, Copy, CheckCircle, XCircle, AlertTriangle, Terminal } from 'lucide-react';
@@ -15,6 +18,9 @@ import {
 } from '@/lib/btsl/types';
 import { generatePSBTCode } from '@/lib/btsl/code-generator';
 import { buildSchemaPsbt, type BuildPsbtResult } from '@/lib/btsl/build-schema-psbt';
+import { prepareMakerContext, type MakerBuildOptions } from '@/lib/btsl/maker-plan';
+import { fetchPrevTx, fetchTipHeight } from '@/lib/btsl/api';
+import { PQ_WITNESS_BYTES } from '@/lib/btsl/pq';
 import { attachWorkflowUtxoBindings } from '@/lib/btsl/workflow-chain';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { oneLight } from 'react-syntax-highlighter/dist/cjs/styles/prism';
@@ -26,19 +32,35 @@ interface CodeGenerationCardProps {
   schemaIndex?: number;
   onResult: (result: ExecutionResult) => void;
   disabled?: boolean;
+  /** Original schema text, used when attaching the proprietary schema hash. */
+  schemaSource?: string;
 }
 
 export type ExecutionResult = BuildPsbtResult;
 
-export function CodeGenerationCard({ document, boundParams, workflowContext, schemaIndex = 0, onResult, disabled }: CodeGenerationCardProps) {
+export function CodeGenerationCard({ document, boundParams, workflowContext, schemaIndex = 0, onResult, disabled, schemaSource }: CodeGenerationCardProps) {
   const [generatedCode, setGeneratedCode] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
   const [executionResult, setExecutionResult] = useState<ExecutionResult | null>(null);
   const [copied, setCopied] = useState(false);
+  const [antiFeeSniping, setAntiFeeSniping] = useState(false);
+  const [includeFullPrevTx, setIncludeFullPrevTx] = useState(false);
+  const [psbtV2, setPsbtV2] = useState(false);
+  const [attachDigest, setAttachDigest] = useState(false);
+  const [pqWitnessExtra, setPqWitnessExtra] = useState(0);
   const logsRef = useRef<string[]>([]);
 
-  const handleGenerate = useCallback(() => {
+  const makerOptions = useCallback((): MakerBuildOptions => ({
+    antiFeeSniping,
+    includeFullPrevTxForSegwit: includeFullPrevTx,
+    psbtVersion: psbtV2 ? 2 : 0,
+    attachSchemaDigest: attachDigest,
+    schemaSource,
+    pqWitnessExtraBytes: pqWitnessExtra,
+  }), [antiFeeSniping, includeFullPrevTx, psbtV2, attachDigest, schemaSource, pqWitnessExtra]);
+
+  const handleGenerate = useCallback(async () => {
     if (!document || !boundParams) return;
 
     setIsGenerating(true);
@@ -46,14 +68,28 @@ export function CodeGenerationCard({ document, boundParams, workflowContext, sch
     logsRef.current = [];
 
     try {
-      const code = generatePSBTCode(document, boundParams, schemaIndex, workflowContext ?? { steps: {} });
+      const schema = document.schemas[schemaIndex];
+      const prepared = await prepareMakerContext(
+        document,
+        schema,
+        boundParams,
+        makerOptions(),
+        { fetchPrevTx, fetchTipHeight }
+      );
+      const code = generatePSBTCode(
+        document,
+        prepared.bound,
+        schemaIndex,
+        workflowContext ?? { steps: {} },
+        prepared.options
+      );
       setGeneratedCode(code);
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : 'Code generation failed';
       setExecutionResult({
         success: false,
         error: {
-          code: errorMsg.startsWith('BTSL_ERR') ? errorMsg.split(':')[0] : 'BTSL_ERR_00',
+          code: errorMsg.match(/BTSL_ERR_[0-9]+[a-z]?/)?.[0] ?? 'BTSL_ERR_00',
           message: errorMsg
         },
         logs: []
@@ -61,7 +97,7 @@ export function CodeGenerationCard({ document, boundParams, workflowContext, sch
     }
 
     setIsGenerating(false);
-  }, [document, boundParams, schemaIndex, workflowContext]);
+  }, [document, boundParams, schemaIndex, workflowContext, makerOptions]);
 
   const handleRun = useCallback(async () => {
     if (!generatedCode) return;
@@ -112,7 +148,21 @@ export function CodeGenerationCard({ document, boundParams, workflowContext, sch
       
       const wf = workflowContext ?? { steps: {} };
       const bound = await attachWorkflowUtxoBindings(document!, schemaIndex, boundParams!, wf);
-      const simulatedResult = await buildSchemaPsbt(document!, bound, wf, schemaIndex, logs);
+      const schema = document!.schemas[schemaIndex];
+      const prepared = await prepareMakerContext(document!, schema, bound, makerOptions(), {
+        fetchPrevTx,
+        fetchTipHeight,
+      });
+      const code = generatePSBTCode(document!, prepared.bound, schemaIndex, wf, prepared.options);
+      setGeneratedCode(code);
+      const simulatedResult = await buildSchemaPsbt(
+        document!,
+        prepared.bound,
+        wf,
+        schemaIndex,
+        logs,
+        prepared.options
+      );
       
       setExecutionResult(simulatedResult);
       logsRef.current = logs;
@@ -138,7 +188,7 @@ export function CodeGenerationCard({ document, boundParams, workflowContext, sch
     }
 
     setIsRunning(false);
-  }, [generatedCode, document, boundParams, onResult, schemaIndex, workflowContext]);
+  }, [generatedCode, document, boundParams, onResult, schemaIndex, workflowContext, makerOptions]);
 
   const handleCopy = useCallback(async () => {
     if (!generatedCode) return;
@@ -193,8 +243,49 @@ export function CodeGenerationCard({ document, boundParams, workflowContext, sch
 
         {!disabled && (
           <>
+            <div className="rounded-lg border p-3 space-y-3">
+              <p className="text-sm font-medium">Signer options</p>
+              <div className="flex items-center justify-between gap-3">
+                <Label htmlFor="opt-locktime" className="text-sm font-normal">
+                  Anti-fee-sniping nLockTime (current height). Skipped when an input sets sequence.
+                </Label>
+                <Switch id="opt-locktime" checked={antiFeeSniping} onCheckedChange={setAntiFeeSniping} />
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <Label htmlFor="opt-prevtx" className="text-sm font-normal">
+                  Include the full previous transaction on segwit inputs. Legacy inputs always include it.
+                </Label>
+                <Switch id="opt-prevtx" checked={includeFullPrevTx} onCheckedChange={setIncludeFullPrevTx} />
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <Label htmlFor="opt-v2" className="text-sm font-normal">
+                  Export PSBT v2 (BIP-370). v0 stays the default.
+                </Label>
+                <Switch id="opt-v2" checked={psbtV2} onCheckedChange={setPsbtV2} />
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <Label htmlFor="opt-digest" className="text-sm font-normal">
+                  Attach the schema SHA-256 as a proprietary PSBT field (id BTSL). Off by default.
+                </Label>
+                <Switch id="opt-digest" checked={attachDigest} onCheckedChange={setAttachDigest} />
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <Label htmlFor="opt-pq" className="text-sm font-normal">
+                  Extra witness bytes for the fee estimate only (ML-DSA-44 material is about {PQ_WITNESS_BYTES['ML-DSA-44']} bytes before the leaf).
+                </Label>
+                <Input
+                  id="opt-pq"
+                  type="number"
+                  min={0}
+                  value={pqWitnessExtra}
+                  onChange={(e) => setPqWitnessExtra(Math.max(0, Number(e.target.value) || 0))}
+                  className="h-8 w-28"
+                />
+              </div>
+            </div>
+
             <Button 
-              onClick={handleGenerate} 
+              onClick={() => void handleGenerate()} 
               className="w-full"
               disabled={isGenerating}
             >
