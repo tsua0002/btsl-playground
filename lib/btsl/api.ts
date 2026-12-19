@@ -1,6 +1,7 @@
 // BTSL API Utilities - External API calls for UTXO resolution and fee rate
 
 import { ResolvedUTXO } from './types';
+import { confirmationCount, outpointProblems } from './utxo-binding';
 
 const PUBKEY_HEX_REGEX = /^[0-9a-fA-F]{66}$/;
 
@@ -100,7 +101,8 @@ export async function fetchUTXOsByAddress(address: string): Promise<Array<{ txid
 export async function fetchUTXOByPubkey(
   pubkeyHex: string,
   network: 'mainnet' | 'testnet' = 'mainnet',
-  addressType: PubkeyAddressType = 'P2WPKH'
+  addressType: PubkeyAddressType = 'P2WPKH',
+  opts: FetchUtxoOptions = {}
 ): Promise<ResolvedUTXO> {
   let address: string;
   switch (addressType) {
@@ -118,11 +120,11 @@ export async function fetchUTXOByPubkey(
     throw new Error(`BTSL_ERR_09: No UTXO found for this pubkey (${addressType})`);
   }
   const first = utxos[0];
-  return fetchUTXO(first.txid, first.vout);
+  return fetchUTXO(first.txid, first.vout, opts);
 }
 
 /** Resolve a UTXO from a Bitcoin address (largest-first). */
-export async function fetchUTXOByAddress(address: string): Promise<ResolvedUTXO> {
+export async function fetchUTXOByAddress(address: string, opts: FetchUtxoOptions = {}): Promise<ResolvedUTXO> {
   const { valid } = validateAddress(address);
   if (!valid) {
     throw new Error('BTSL_ERR_04e: Invalid address — expected a valid Bitcoin address');
@@ -132,11 +134,42 @@ export async function fetchUTXOByAddress(address: string): Promise<ResolvedUTXO>
     throw new Error('BTSL_ERR_09: No UTXO found for this address');
   }
   const first = utxos[0];
-  return fetchUTXO(first.txid, first.vout);
+  return fetchUTXO(first.txid, first.vout, opts);
+}
+
+export interface FetchUtxoOptions {
+  /** When true, reject spent outputs and outputs below `minConfirmations`. */
+  checkSpendable?: boolean;
+  /** Default 1 when `checkSpendable` is set. Use 0 to allow unconfirmed outputs. */
+  minConfirmations?: number;
+  /** Attach the raw previous transaction (needed for legacy nonWitnessUtxo). */
+  includePrevTx?: boolean;
+}
+
+export async function fetchPrevTx(txid: string): Promise<Uint8Array> {
+  const response = await fetch(`https://blockstream.info/api/tx/${txid}/hex`);
+  if (!response.ok) {
+    throw new Error(`BTSL_ERR_05: previous transaction ${txid} not available (${response.status})`);
+  }
+  const hex = (await response.text()).trim();
+  if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length % 2 !== 0) {
+    throw new Error(`BTSL_ERR_05: previous transaction ${txid} hex is not valid`);
+  }
+  return Uint8Array.from(Buffer.from(hex, 'hex'));
+}
+
+export async function fetchTipHeight(): Promise<number> {
+  const response = await fetch('https://blockstream.info/api/blocks/tip/height');
+  if (!response.ok) {
+    throw new Error(`BTSL_ERR_05: block tip unavailable (${response.status})`);
+  }
+  const tip = Number((await response.text()).trim());
+  if (!Number.isInteger(tip) || tip < 0) throw new Error('BTSL_ERR_05: block tip is not a height');
+  return tip;
 }
 
 // Fetch UTXO data from Blockstream API
-export async function fetchUTXO(txid: string, vout: number): Promise<ResolvedUTXO> {
+export async function fetchUTXO(txid: string, vout: number, opts: FetchUtxoOptions = {}): Promise<ResolvedUTXO> {
   try {
     const response = await fetch(`https://blockstream.info/api/tx/${txid}`);
     
@@ -156,15 +189,53 @@ export async function fetchUTXO(txid: string, vout: number): Promise<ResolvedUTX
     const output = txData.vout[vout];
     const scriptPubKey = output.scriptpubkey;
     const scriptType = detectScriptTypeFromSpk(scriptPubKey);
-    
-    return {
+
+    let confirmations: number | undefined;
+    if (opts.checkSpendable) {
+      const minConfirmations = opts.minConfirmations ?? 1;
+      const spendRes = await fetch(`https://blockstream.info/api/tx/${txid}/outspend/${vout}`);
+      if (!spendRes.ok) {
+        throw new Error(`BTSL_ERR_05: outspend ${txid}:${vout} unavailable (${spendRes.status})`);
+      }
+      const spend = (await spendRes.json()) as { spent?: boolean; txid?: string; vin?: number };
+      let conf = 0;
+      const status = txData.status as { confirmed?: boolean; block_height?: number } | undefined;
+      if (status?.confirmed) {
+        const tip = await fetchTipHeight();
+        conf = confirmationCount({
+          confirmed: true,
+          blockHeight: status.block_height,
+          tipHeight: tip,
+        });
+      }
+      confirmations = conf;
+      const problems = outpointProblems({
+        txid,
+        vout,
+        spent: Boolean(spend.spent),
+        spentBy: spend.spent && spend.txid ? `${spend.txid}:${spend.vin ?? '?'}` : undefined,
+        confirmations: conf,
+        minConfirmations,
+      });
+      if (problems.length > 0) {
+        throw new Error(`BTSL_ERR_05: ${problems.join('; ')}`);
+      }
+    }
+
+    const resolved: ResolvedUTXO = {
       txid,
       vout,
       value: output.value,
       scriptPubKey,
       scriptType,
-      address: output.scriptpubkey_address
+      address: output.scriptpubkey_address,
+      confirmations,
     };
+    if (opts.includePrevTx || (opts.checkSpendable && scriptType === 'P2PKH')) {
+      const raw = await fetchPrevTx(txid);
+      resolved.prevTxHex = Buffer.from(raw).toString('hex');
+    }
+    return resolved;
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('BTSL_ERR')) {
       throw error;
@@ -188,6 +259,11 @@ export function detectScriptTypeFromSpk(scriptPubKey: string): ResolvedUTXO['scr
   // P2WSH: 0020{32 bytes} = 34 bytes = 68 hex chars
   if (scriptPubKey.length === 68 && scriptPubKey.startsWith('0020')) {
     return 'P2WSH';
+  }
+
+  // BIP-360 draft P2MR: OP_2 OP_PUSHBYTES_32 (witness v2). Display only.
+  if (scriptPubKey.length === 68 && scriptPubKey.toLowerCase().startsWith('5220')) {
+    return 'P2MR';
   }
   
   // P2PKH: 76a914{20 bytes}88ac = 25 bytes = 50 hex chars
@@ -255,6 +331,14 @@ export function validateAddress(address: string): { valid: boolean; type: string
   // Testnet P2TR (tb1p...)
   if (/^tb1p[a-z0-9]{58}$/.test(address)) {
     return { valid: true, type: 'P2TR' };
+  }
+
+  // BIP-360 draft P2MR (bc1z… / tb1z…). Recognized for display; spends are refused.
+  if (/^bc1z[a-z0-9]{20,90}$/.test(address)) {
+    return { valid: true, type: 'P2MR' };
+  }
+  if (/^tb1z[a-z0-9]{20,90}$/.test(address)) {
+    return { valid: true, type: 'P2MR' };
   }
   
   // Legacy P2PKH mainnet (1...)

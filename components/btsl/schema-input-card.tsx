@@ -19,9 +19,11 @@ interface SchemaInputCardProps {
   activeExampleId?: string | null;
   /** `null` when the user edits the schema manually or uploads a file — clears catalog example tracking */
   onExampleSelected?: (id: string | null) => void;
+  /** Raw schema text after a successful parse, for the optional proprietary hash. */
+  onSchemaSource?: (source: string) => void;
 }
 
-export function SchemaInputCard({ onParsed, disabled, activeExampleId, onExampleSelected }: SchemaInputCardProps) {
+export function SchemaInputCard({ onParsed, disabled, activeExampleId, onExampleSelected, onSchemaSource }: SchemaInputCardProps) {
   const [schema, setSchema] = useState('');
   const [parseResult, setParseResult] = useState<ParseResult | null>(null);
   const [isParsing, setIsParsing] = useState(false);
@@ -52,6 +54,7 @@ export function SchemaInputCard({ onParsed, disabled, activeExampleId, onExample
         setParseResult(result);
         
         if (result.success) {
+          onSchemaSource?.(schema);
           onParsed(result);
         }
       } catch (error) {
@@ -67,7 +70,7 @@ export function SchemaInputCard({ onParsed, disabled, activeExampleId, onExample
       }
       setIsParsing(false);
     }, 100);
-  }, [schema, onParsed]);
+  }, [schema, onParsed, onSchemaSource]);
 
   const applyExample = useCallback(
     async (example: ExampleDefinition) => {
@@ -86,6 +89,7 @@ export function SchemaInputCard({ onParsed, disabled, activeExampleId, onExample
           const result = parseBTSL(example.btsl);
           setParseResult(result);
           if (result.success) {
+            onSchemaSource?.(example.btsl);
             onParsed(result);
 
             requestAnimationFrame(() => {
@@ -118,7 +122,7 @@ export function SchemaInputCard({ onParsed, disabled, activeExampleId, onExample
         }
       }, 80);
     },
-    [disabled, onParsed]
+    [disabled, onParsed, onSchemaSource]
   );
 
   // Sync external activeExampleId into local state and auto-apply

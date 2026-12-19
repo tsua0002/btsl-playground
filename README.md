@@ -36,8 +36,8 @@ Schema Input → Parameter Binding → Code Generation → PSBT Output
 
 1. **Schema Input** — Paste or select a BTSL schema from the built-in catalog.
 2. **Parameter Binding** — Fill `@PARAM` values (UTXOs, addresses, fee rate). UTXOs are fetched live from Blockstream API, fee rates from Mempool.space.
-3. **Code Generation** — Generates standalone JavaScript that constructs the PSBT via `bitcoinjs-lib`, runs `calc`, evaluates `ASSERT`, and performs the zero-trust audit (balance check, dust check, weight check).
-4. **PSBT Output** — Export the unsigned PSBT as Base64 or Hex. Import into Sparrow, Coldcard, bitcoin-cli, or any BIP174-compatible signer.
+3. **Code Generation** — Generates standalone JavaScript from the same field plan the Maker uses (`sequence`, BIP-371 tap leaves, `nonWitnessUtxo`, optional BIP-32 origins), runs `calc`, evaluates `ASSERT`, and performs the zero-trust audit (balance check, per-type dust check, weight check).
+4. **PSBT Output** — Export the unsigned PSBT as Base64, Hex, a `.psbt` file, or BBQr (hex frames). Optional PSBT v2 and an optional proprietary schema hash. Import into Sparrow, Coldcard, bitcoin-cli, or any BIP174-compatible signer.
 5. **Validator** — Same bindings (and optional `.params` merge) plus a PSBT: independent chain fetch for inputs, **O-1/O-2**, ASSERT replay, balance and dust checks per §9.3.1.
 
 ## Built-in Examples
@@ -69,7 +69,7 @@ Parser corpus tests validate all built-in examples and error cases against deter
 
 ## Status
 
-The playground tracks **BTSL v1.0**: **Maker** (PSBT construction, `calc`, generated audit helpers) and **Checker / Validator** (`runCheckerPipeline`, §9.3.1 — shape, field-level I-/O- predicates, chain-certified inputs, algebraic replay, ASSERT). Behavior is intended to match the normative spec; report gaps against `docs/spec/` or the upstream [btsl-standard](https://github.com/tsua0002/btsl-standard) repo.
+The playground tracks **BTSL v1.0** plus signer-facing PSBT fields: **Maker** (PSBT construction, `calc`, generated code on the same plan) and **Checker / Validator** (`runCheckerPipeline`, §9.3.1, including PSBT v2 input). Behavior is intended to match the normative spec; report gaps against `docs/spec/` or the upstream [btsl-standard](https://github.com/tsua0002/btsl-standard) repo. Witness v2 / 32-byte programs are shown as experimental `bc1z…` addresses and are not spendable here.
 
 ## License
 

@@ -5,6 +5,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
+import { Input } from '@/components/ui/input';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Spinner } from '@/components/ui/spinner';
@@ -37,6 +38,7 @@ interface ValidatorCardProps {
   schemaName: string | null;
   onValidationComplete?: (success: boolean) => void;
   disabled?: boolean;
+  schemaSource?: string;
 }
 
 const VALIDATOR_CARD_TITLE = 'Validator — Checker';
@@ -53,12 +55,19 @@ export function ValidatorCard({
   schemaName,
   onValidationComplete,
   disabled,
+  schemaSource,
 }: ValidatorCardProps) {
   const [psbtOverride, setPsbtOverride] = useState('');
   const [isRunning, setIsRunning] = useState(false);
   const [logs, setLogs] = useState<string[]>([]);
   const [lastError, setLastError] = useState<{ code: string; message: string } | null>(null);
   const [authorized, setAuthorized] = useState<boolean | null>(null);
+  const [pqWitnessExtra, setPqWitnessExtra] = useState(0);
+
+  useEffect(() => {
+    const fromMaker = executionResult?.summary?.pqWitnessExtraBytes;
+    if (typeof fromMaker === 'number') setPqWitnessExtra(fromMaker);
+  }, [executionResult?.summary?.pqWitnessExtraBytes]);
 
   useEffect(() => {
     setLogs([]);
@@ -119,7 +128,8 @@ export function ValidatorCard({
         document,
         schema,
         hydrated.bound,
-        workflowContext
+        workflowContext,
+        { pqWitnessExtraBytes: pqWitnessExtra, schemaSource }
       );
 
       setLogs(result.logs);
@@ -147,6 +157,8 @@ export function ValidatorCard({
     workflowContext,
     psbtOverride,
     onValidationComplete,
+    pqWitnessExtra,
+    schemaSource,
   ]);
 
   if (disabled) {
@@ -227,6 +239,20 @@ export function ValidatorCard({
             value={psbtOverride}
             onChange={(e) => setPsbtOverride(e.target.value)}
             className="font-mono text-xs min-h-[80px]"
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-3">
+          <Label htmlFor="checker-pq" className="text-sm font-normal">
+            PQ witness-size override (bytes). Must match the Maker estimate or output amounts will not replay.
+          </Label>
+          <Input
+            id="checker-pq"
+            type="number"
+            min={0}
+            value={pqWitnessExtra}
+            onChange={(e) => setPqWitnessExtra(Math.max(0, Number(e.target.value) || 0))}
+            className="h-8 w-28"
           />
         </div>
 

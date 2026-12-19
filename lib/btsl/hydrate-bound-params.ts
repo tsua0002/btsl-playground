@@ -21,6 +21,9 @@ import {
   type PubkeyAddressType,
 } from './api';
 import { parseWorkflowOutpoint, resolveWorkflowUtxo } from './workflow-utxo';
+import { findDuplicateOutpoints } from './utxo-binding';
+import type { Bip32Origin } from './bip32-origin';
+import type { FetchUtxoOptions } from './api';
 
 export interface HydrateBoundParamsOptions {
   payloadParamNames: string[];
@@ -34,6 +37,9 @@ export interface HydrateBoundParamsOptions {
    * When hydrating from a string-only source, reuse payload-as-text flags from an existing binding.
    */
   existingPayloadAsTextFallback?: Record<string, boolean | undefined>;
+  /** Reject spent outpoints and those below the confirmation floor. Workflow parents are skipped. */
+  utxoCheck?: FetchUtxoOptions;
+  bip32ByParam?: Record<string, Bip32Origin>;
 }
 
 function typeResolvedForParam(
@@ -125,16 +131,18 @@ export async function hydrateBoundParamsFromValues(
         try {
           const utxo =
             srcType === 'ADDRESS'
-              ? await fetchUTXOByAddress(srcRaw)
+              ? await fetchUTXOByAddress(srcRaw, opts.utxoCheck)
               : await fetchUTXOByPubkey(
                   srcRaw,
                   'mainnet',
-                  opts.derivedParamAddressTypes[p.name] ?? 'P2WPKH'
+                  opts.derivedParamAddressTypes[p.name] ?? 'P2WPKH',
+                  opts.utxoCheck
                 );
           bound[p.name] = {
             type: p.type,
             rawValue: `${utxo.txid}:${utxo.vout}`,
             resolved: utxo,
+            bip32: opts.bip32ByParam?.[p.name],
           };
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
@@ -158,6 +166,7 @@ export async function hydrateBoundParamsFromValues(
           type: p.type,
           rawValue: `${resolved.utxo.txid}:${resolved.utxo.vout}`,
           resolved: resolved.utxo,
+          bip32: opts.bip32ByParam?.[p.name],
         };
         continue;
       }
@@ -170,11 +179,12 @@ export async function hydrateBoundParamsFromValues(
         };
       }
       try {
-        const utxo = await fetchUTXO(parsed.txid, parsed.vout);
+        const utxo = await fetchUTXO(parsed.txid, parsed.vout, opts.utxoCheck);
         bound[p.name] = {
           type: p.type,
           rawValue: raw,
           resolved: utxo,
+          bip32: opts.bip32ByParam?.[p.name],
         };
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
@@ -192,12 +202,25 @@ export async function hydrateBoundParamsFromValues(
       type: p.type,
       rawValue: raw,
       resolved: typed.resolved,
+      bip32: opts.bip32ByParam?.[p.name],
       ...(opts.payloadParamNames.includes(p.name) && {
         payloadAsText: Boolean(
           payloadAsText[p.name] ?? opts.existingPayloadAsTextFallback?.[p.name]
         ),
       }),
     };
+  }
+
+  const outpoints: { txid: string; vout: number }[] = [];
+  for (const entry of Object.values(bound)) {
+    const r = entry.resolved;
+    if (r && typeof r === 'object' && 'txid' in r && typeof r.vout === 'number') {
+      outpoints.push({ txid: r.txid, vout: r.vout });
+    }
+  }
+  const duplicates = findDuplicateOutpoints(outpoints);
+  if (duplicates.length > 0) {
+    return { ok: false, errors: [`BTSL_ERR_12: duplicate outpoint ${duplicates.join(', ')}`] };
   }
 
   return { ok: true, bound };
