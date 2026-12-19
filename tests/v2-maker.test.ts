@@ -27,6 +27,7 @@ import {
   readBtslSchemaDigest,
   schemaDigest,
 } from '@/lib/btsl/psbt-codec';
+import { mempoolPreviewHex } from '@/lib/btsl/mempool-preview';
 
 vi.mock('@/lib/btsl/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/btsl/api')>();
@@ -516,5 +517,115 @@ PSBT_SCHEMA LEGACY:
     }
     expect(parseBTSL('').success).toBe(false);
     expect(() => parseBTSL('VERSION: 1\n\nNOT_A_SECTION:\n    nope')).not.toThrow();
+  });
+
+  it('uses the v0 hex for mempool preview when PSBT v2 export is selected', async () => {
+    const example = EXAMPLES_CATALOG.find((e) => e.id === 'op_return_deploy')!;
+    const parsed = parseBTSL(example.btsl);
+    const document = parsed.document!;
+    const u = utxo('d2'.repeat(32), 0, 80_000, P2WPKH, 'P2WPKH');
+    const bound: BoundParams = {
+      USER: param('UTXO', `${u.txid}:0`, u),
+      PAYLOAD: param('HEX_DATA', 'aa', 'aa'),
+      FEE_RATE: param('FEERATE', '1', 1),
+    };
+    const result = await buildSchemaPsbt(document, bound, { steps: {} }, 0, [], { psbtVersion: 2 });
+    expect(result.success, result.error?.message).toBe(true);
+    expect(result.previewPsbtHex).toBeTruthy();
+    expect(result.psbtHex).not.toBe(result.previewPsbtHex);
+    expect(psbtVersionOf(Buffer.from(result.previewPsbtHex!, 'hex'))).toBe(0);
+    expect(psbtVersionOf(Buffer.from(result.psbtHex!, 'hex'))).toBe(2);
+    expect(mempoolPreviewHex(result)).toBe(result.previewPsbtHex);
+    const v0 = bitcoin.Psbt.fromHex(result.previewPsbtHex!);
+    expect(v0.data.globalMap.unsignedTx).toBeTruthy();
+  });
+
+  it('refuses a NATIVE P2WPKH input bound to a P2PKH UTXO', async () => {
+    const example = EXAMPLES_CATALOG.find((e) => e.id === 'op_return_deploy')!;
+    const parsed = parseBTSL(example.btsl);
+    const legacyAddr = '1BitcoinEaterAddressDontSendf59kuE';
+    const script = Buffer.from(spkOf(legacyAddr), 'hex');
+    const u: ResolvedUTXO = {
+      txid: 'd3'.repeat(32),
+      vout: 0,
+      value: 80_000,
+      scriptPubKey: script.toString('hex'),
+      scriptType: 'P2PKH',
+      address: legacyAddr,
+    };
+    const bound: BoundParams = {
+      USER: param('UTXO', `${u.txid}:0`, u),
+      PAYLOAD: param('HEX_DATA', 'aa', 'aa'),
+      FEE_RATE: param('FEERATE', '1', 1),
+    };
+    await expect(buildSchemaPsbt(parsed.document!, bound, { steps: {} }, 0, [])).rejects.toThrow(
+      /declared NATIVE_P2WPKH but chain UTXO is P2PKH/
+    );
+  });
+
+  it('accepts an untyped P2PKH input and writes nonWitnessUtxo', async () => {
+    const src = `VERSION: 1
+CONST:
+    DUST_LIMIT = 546
+PSBT_SCHEMA UNTYPED_LEGACY:
+    PARAMS:
+        @U:UTXO
+        @FEE_RATE:FEERATE
+        @DEST:ADDRESS
+    INPUTS:
+        0:
+            utxo: @U
+    OUTPUTS:
+        0: @DEST 10000 sats
+        1: CHANGE @U.address change_amount sats
+    calc:
+        fees = vSize(CURRENT_PSBT) * @FEE_RATE
+        change_amount = REF(@U.amount) - 10000 - fees
+    ASSERT:
+        0: change_amount >= DUST_LIMIT
+`;
+    const parsed = parseBTSL(src);
+    expect(parsed.success).toBe(true);
+    expect(parsed.document!.schemas[0].inputs[0].type).toBeUndefined();
+    const legacyAddr = '1BitcoinEaterAddressDontSendf59kuE';
+    const script = Buffer.from(spkOf(legacyAddr), 'hex');
+    const prev = new bitcoin.Transaction();
+    prev.version = 1;
+    prev.addInput(Buffer.alloc(32), 0);
+    prev.addOutput(script, BigInt(80000));
+    const raw = Buffer.from(prev.toBuffer()).toString('hex');
+    const u: ResolvedUTXO = {
+      txid: 'd4'.repeat(32),
+      vout: 0,
+      value: 80_000,
+      scriptPubKey: script.toString('hex'),
+      scriptType: 'P2PKH',
+      address: legacyAddr,
+      prevTxHex: raw,
+    };
+    const bound: BoundParams = {
+      U: param('UTXO', `${u.txid}:0`, u),
+      FEE_RATE: param('FEERATE', '1', 1),
+      DEST: param('ADDRESS', P2WPKH, P2WPKH),
+    };
+    const result = await buildSchemaPsbt(parsed.document!, bound, { steps: {} }, 0, []);
+    expect(result.success, result.error?.message).toBe(true);
+    const psbt = bitcoin.Psbt.fromBase64(result.psbtBase64!);
+    expect(psbt.data.inputs[0].nonWitnessUtxo).toBeTruthy();
+    expect(psbt.data.inputs[0].witnessUtxo).toBeUndefined();
+  });
+
+  it('emits a whitespace regex in generated buildOutput', () => {
+    const example = EXAMPLES_CATALOG.find((e) => e.id === 'op_return_deploy')!;
+    const parsed = parseBTSL(example.btsl);
+    const u = utxo('d5'.repeat(32), 0, 80_000, P2WPKH, 'P2WPKH');
+    const bound: BoundParams = {
+      USER: param('UTXO', `${u.txid}:0`, u),
+      PAYLOAD: param('HEX_DATA', 'aa bb', 'aa bb'),
+      FEE_RATE: param('FEERATE', '1', 1),
+    };
+    const code = generatePSBTCode(parsed.document!, bound, 0, { steps: {} });
+    expect(code).toContain(".replace(/\\s/g, '')");
+    expect(code).not.toContain(".replace(/s/g, '')");
   });
 });

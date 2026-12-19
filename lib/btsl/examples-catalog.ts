@@ -299,10 +299,11 @@ A2=1800
 A3=2100
 `;
 
-/** OP_RETURN_DEPLOY — demo fixture (mainnet UTXO ref + payload hex; needs wallet value for change ≥ dust after fee). */
+/** OP_RETURN_DEPLOY — demo fixture. USER is a confirmed P2WPKH outpoint (schema declares NATIVE P2WPKH). */
 const DEMO_PARAMS_OP_RETURN_DEPLOY = `# TEMPLATE
 
-USER=3387418aaddb4927209c5032f515aa442a6587d6e54677f08a03b8fa7789e688:1
+# Confirmed P2WPKH, unspent when this fixture was written. Not signable without the key.
+USER=d313a695b96034c53864e5ea577ea7e6376e6297ddf4c01b07ad0c718b1fcfb3:0
 
 # Small OP_RETURN payload as HEX_DATA
 PAYLOAD=${DEMO_OP_RETURN_PAYLOAD_HEX}
@@ -310,11 +311,11 @@ PAYLOAD=${DEMO_OP_RETURN_PAYLOAD_HEX}
 FEE_RATE=2
 `;
 
-/** Taproot timelock vault — demo `.params` (mainnet funding UTXO + shared P2TR demo keys). */
+/** Taproot timelock vault — demo `.params`. FUNDING_UTXO is P2WPKH, matching VAULT_DEPOSIT's NATIVE P2WPKH input. */
 const DEMO_PARAMS_TAPROOT_VAULT = `# TEMPLATE
 
-# For VAULT_DEPOSIT
-FUNDING_UTXO=89336a85c8fbb0062c7cbc4be15266862551e7d6f803497d5fc26ad46ed98524:0
+# For VAULT_DEPOSIT — confirmed P2WPKH, large enough for the 100000 sat vault output.
+FUNDING_UTXO=d9de03e465b45b2b91b8a00d088ecbf27c75197b4cd57e1a39d3e548985231ce:3
 FEE_RATE=2
 
 # Shared public key used in SCRIPT_DEFS (HEX_DATA, 33-byte compressed)

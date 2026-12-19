@@ -72,6 +72,8 @@ export interface BuildPsbtResult {
   success: boolean;
   psbtBase64?: string;
   psbtHex?: string;
+  /** PSBT v0 hex for mempool.space preview. v2 export omits the unsigned transaction. */
+  previewPsbtHex?: string;
   summary?: PsbtSummary;
   error?: {
     code: string;
@@ -416,6 +418,7 @@ export async function buildSchemaPsbt(
     success: true,
     psbtBase64,
     psbtHex,
+    previewPsbtHex: toHex(v0Bytes),
     summary: {
       inputs: inputValues.map((v, i) => ({
         index: i,

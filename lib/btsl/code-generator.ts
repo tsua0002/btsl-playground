@@ -547,7 +547,7 @@ function buildOutput(outputDef, calcVars) {
     }
 
     case 'SCRIPT': {
-      const h = (outputDef.scriptHex || '').replace(/^0x/i, '').replace(/\s/g, '');
+      const h = (outputDef.scriptHex || '').replace(/^0x/i, '').replace(/\\s/g, '');
       if (!h || h.length % 2 !== 0) {
         throw new Error('BTSL_ERR_04c: SCRIPT output requires scriptHex');
       }
@@ -558,7 +558,7 @@ function buildOutput(outputDef, calcVars) {
     }
 
     case 'OP_RETURN': {
-      const payloadHex = (outputDef.payload || '').replace(/^0x/i, '').replace(/\s/g, '');
+      const payloadHex = (outputDef.payload || '').replace(/^0x/i, '').replace(/\\s/g, '');
       if (payloadHex.length / 2 > 80) {
         console.warn('BTSL_WARN_04: OP_RETURN payload exceeds 80 bytes');
       }

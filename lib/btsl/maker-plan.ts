@@ -91,10 +91,37 @@ export function resolvedUtxo(bound: BoundParams, paramName: string): ResolvedUTX
   return param.resolved as ResolvedUTXO;
 }
 
+const NATIVE_CHAIN_TYPE: Record<string, ResolvedUTXO['scriptType']> = {
+  NATIVE_P2PKH: 'P2PKH',
+  NATIVE_P2WPKH: 'P2WPKH',
+  NATIVE_P2TR_KEY: 'P2TR',
+};
+
+/**
+ * Typed `NATIVE` inputs are normative (spec `single_input`). A mismatch is refused
+ * with the same I-1 wording the Checker uses. Untyped inputs infer the chain type.
+ */
+export function assertNativeInputMatchesChain(input: BTSLInput, scriptPubKey: string): void {
+  const chainType = detectScriptTypeFromSpk(scriptPubKey);
+  const expected = input.type ? NATIVE_CHAIN_TYPE[input.type] : undefined;
+  if (expected && chainType !== expected) {
+    throw new Error(
+      `BTSL_ERR_01: Input ${input.index}: declared ${input.type} but chain UTXO is ${chainType}. Bind a ${expected} UTXO, or update the schema to the matching NATIVE type, or omit native_input_type.`
+    );
+  }
+  // A declared segwit input must not be written as witnessUtxo on a legacy P2PKH output.
+  if (input.type && input.type !== 'NATIVE_P2PKH' && chainType === 'P2PKH') {
+    throw new Error(
+      `BTSL_ERR_01: Input ${input.index}: declared ${input.type} but chain UTXO is P2PKH. Bind a matching UTXO, or update the schema to NATIVE P2PKH, or omit native_input_type.`
+    );
+  }
+}
+
 function isSegwitInput(input: BTSLInput, spk: string): boolean {
+  const chainType = detectScriptTypeFromSpk(spk);
   if (input.type === 'NATIVE_P2PKH') return false;
-  if (input.type) return true;
-  return detectScriptTypeFromSpk(spk) !== 'P2PKH';
+  if (!input.type) return chainType !== 'P2PKH';
+  return chainType !== 'P2PKH';
 }
 
 function needsPrevTx(input: BTSLInput, spk: string, includeSegwit: boolean): boolean {
@@ -118,6 +145,7 @@ export async function prepareMakerContext(
   for (const input of schema.inputs) {
     const utxo = resolvedUtxo(next, utxoParamName(input));
     if (!utxo) continue;
+    assertNativeInputMatchesChain(input, utxo.scriptPubKey);
     if (!needsPrevTx(input, utxo.scriptPubKey, includeSegwit)) continue;
     if (utxo.prevTxHex) continue;
     if (!fetchPrev) {
@@ -289,6 +317,7 @@ export function planMakerFields(
 
     if (!utxo) return planned;
 
+    assertNativeInputMatchesChain(input, utxo.scriptPubKey);
     const legacy = !isSegwitInput(input, utxo.scriptPubKey);
     planned.legacy = legacy;
     const wantPrev = needsPrevTx(input, utxo.scriptPubKey, Boolean(options.includeFullPrevTxForSegwit));

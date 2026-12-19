@@ -26,6 +26,7 @@ import type { ExecutionResult } from './code-generation-card';
 import type { WorkflowContext } from '@/lib/btsl/types';
 import { BbqrModal, QRCodeModal } from '@/components/btsl/qr-code-display';
 import { downloadPsbt, psbtFilename } from '@/lib/btsl/psbt-codec';
+import { mempoolPreviewHex } from '@/lib/btsl/mempool-preview';
 
 interface PSBTOutputCardProps {
   result: ExecutionResult | null;
@@ -107,13 +108,13 @@ export function PSBTOutputCard({
 
   const mempoolPreviewHref = useMemo(() => {
     if (!result?.success) return null;
-    const hex = result.psbtHex?.trim();
+    const hex = mempoolPreviewHex(result);
     if (!hex) return null;
     return `https://mempool.space/tx/preview#tx=${encodeURIComponent(hex)}`;
-  }, [result?.success, result?.psbtHex]);
+  }, [result]);
 
   /** Practical URL length limits vary by browser; warn only on very large PSBTs. */
-  const mempoolPreviewMaybeTooLong = (result?.psbtHex?.length ?? 0) > 16_000;
+  const mempoolPreviewMaybeTooLong = (result ? mempoolPreviewHex(result)?.length ?? 0 : 0) > 16_000;
 
   const psbtBytes = useMemo(() => {
     const b64 = result?.success ? result.psbtBase64 : undefined;
@@ -193,6 +194,12 @@ export function PSBTOutputCard({
           <div className="flex flex-col gap-2 rounded-lg border bg-muted/20 p-3 sm:flex-row sm:items-center sm:justify-between">
             <p className="text-sm text-muted-foreground">
               Inspect inputs and outputs in mempool.space&apos;s preview (unsigned PSBT as hex in the URL fragment).
+              {summary?.psbtVersion === 2 ? (
+                <>
+                  {' '}
+                  PSBT v2 is selected for copy and download. This preview link uses the v0 encoding, because mempool.space reads the unsigned transaction that v2 omits.
+                </>
+              ) : null}
             </p>
             <Button variant="outline" size="sm" className="shrink-0" asChild>
               <a
